@@ -17,8 +17,12 @@ MAX_WORKFLOWS = 4
 MAX_JOBS = 3
 MAX_STEPS = 4
 EVENTS = ("pull_request", "pull_request_target", "workflow_run", "issue_comment", "push", "workflow_dispatch")
-RISKY = ("workflow_run", "issue_comment")
+# Events that are high-risk on their own: target-branch events run in the
+# base repository context and workflow_run chains carry the base token.
+# Derived (fork) requests are additionally marked risky via the request flag.
+RISKY = ("pull_request_target", "workflow_run")
 SOURCES = ("github.event.",)
+HEAD_BRANCH = "github.head_ref"
 PERMISSIONS = ("contents", "pull-requests", "id-token", "all")
 DNS = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 REPO = re.compile(r"^[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*$")
@@ -183,7 +187,7 @@ def classify_trigger(configured, request):
             "workflow": chosen,
             "event": body["event"],
             "fork": body["fork"],
-            "risky": body["event"] in RISKY and body["fork"],
+            "risky": bool(body["fork"]) or body["event"] in RISKY,
             "request": body,
         }
     )
@@ -206,7 +210,13 @@ def _expressions(text):
 
 
 def _source_hit(expression):
-    return expression.startswith("github.event.pull_request.")
+    # Untrusted contexts are the event payload (any github.event.* field)
+    # and the head branch name of a pull request.  Matching only one fixed
+    # field (e.g. pull_request.title) would miss the other payload paths.
+    expression = expression.strip()
+    if expression.startswith(SOURCES):
+        return True
+    return expression == HEAD_BRANCH or expression.startswith(HEAD_BRANCH + ".")
 
 
 def scan_taint(triggered, request):
@@ -217,13 +227,20 @@ def scan_taint(triggered, request):
     findings = []
     for job in triggered["workflow"]["jobs"]:
         for step in job["steps"]:
-            for expression in (_expressions(step["run"]) if step["run"].startswith("${{") else []):
+            # The whole script is scanned: an expression in the middle of a
+            # run command is exactly as dangerous as one at its start.
+            for expression in _expressions(step["run"]):
                 if _source_hit(expression):
                     findings.append({"step": step["name"], "where": "run", "source": expression})
-            for value in step["env"].values():
-                for expression in _expressions(value):
-                    if _source_hit(expression):
-                        findings.append({"step": step["name"], "where": "env", "source": expression})
+            # Scan the environment table and the input (with) table as well;
+            # neither position may be skipped.
+            for where in ("env", "with"):
+                for value in step[where].values():
+                    for expression in _expressions(value):
+                        if _source_hit(expression):
+                            findings.append(
+                                {"step": step["name"], "where": where, "source": expression}
+                            )
     state = dict(triggered)
     state.update(
         {
@@ -242,7 +259,10 @@ def check_quote(tainted, request):
         return tainted
     _request(request)
     for finding in tainted["findings"]:
-        if finding["where"] in ("run", "env", "with"):
+        # Only environment-variable indirection is the safe form.  A raw
+        # untrusted expression inline in the script or in the input table
+        # stops the audit at the quote stage, wherever it sits in the text.
+        if finding["where"] in ("run", "with"):
             return _skip("quote", "injection")
     state = dict(tainted)
     state.update({"state": "quoted", "stage": "quote", "stages": list(STAGES[:4])})
@@ -250,7 +270,13 @@ def check_quote(tainted, request):
 
 
 def _uses_secrets(step):
-    return "secrets." in step["run"]
+    # Any reference that reads a secret counts, in the script body or in
+    # either table (environment / inputs).
+    if "secrets." in step["run"]:
+        return True
+    return any("secrets." in value for value in step["env"].values()) or any(
+        "secrets." in value for value in step["with"].values()
+    )
 
 
 def check_permission(quoted, request):
@@ -264,7 +290,7 @@ def check_permission(quoted, request):
         return state
     workflow = quoted["workflow"]
     permissions = workflow["permissions"]
-    if permissions.get("contents") == "write":
+    if permissions.get("all") == "write":
         return _skip("permission", "permission")
     for job in workflow["jobs"]:
         for step in job["steps"]:
@@ -281,13 +307,18 @@ def decide(permitted, now):
         return permitted
     stamp = _int(now, 0, 10 ** 9)
     sources = ",".join(sorted({finding["source"] for finding in permitted["findings"]}))
+    # The audit summary binds the repository, the workflow name, the event
+    # and the hit untrusted sources; a different workflow or event must
+    # produce a different digest.
     material = "|".join(
         [
             permitted["repository"],
+            permitted["workflow"]["name"],
+            permitted["event"],
             sources,
         ]
     )
-    digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:24]
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]
     state = dict(permitted)
     state.update(
         {
